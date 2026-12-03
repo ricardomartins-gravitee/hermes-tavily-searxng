@@ -1,5 +1,6 @@
 """Search-only Hermes backend: keyed Tavily with SearXNG fallback."""
 import json
+import re
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from agent.web_search_provider import WebSearchProvider, get_provider_env
@@ -10,15 +11,19 @@ MAX_QUERY = 4096
 MAX_URL = 2048
 MAX_TITLE = 512
 MAX_CONTENT = 4096
+_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
-def _request(url, payload, headers):
-    # No redirects: never forward bearer credentials or silently change endpoint.
-    if headers.get('Authorization'):
+def _request(url, payload, headers, method=None):
+    # No redirects: never forward credentials or silently change endpoint.
+    # Keyed Tavily is POSTed; keyless JSON endpoints are queried with GET.
+    if method is None:
+        method = 'POST' if headers.get('Authorization') else 'GET'
+    if method == 'POST':
         request = Request(url, data=json.dumps(payload).encode(), headers=headers, method='POST')
     else:
         request = Request(url + '?' + urlencode(payload), headers=headers, method='GET')
@@ -27,6 +32,25 @@ def _request(url, payload, headers):
     if len(raw) > MAX_BODY:
         raise ValueError('response too large')
     return json.loads(raw)
+
+
+def _valid_base(base):
+    # Trusted administrator configuration; credentials and query/fragment are rejected.
+    try:
+        parts = urlsplit(base)
+        parts.port  # Validate the port even though it is optional.
+        return (len(base) <= MAX_URL and '?' not in base and '#' not in base
+                and '@' not in parts.netloc and parts.scheme in ('http', 'https')
+                and bool(parts.hostname) and not any(ord(c) <= 32 or ord(c) == 127
+                or 0xD800 <= ord(c) <= 0xDFFF for c in base))
+    except ValueError:
+        return False
+
+
+def _valid_token(value):
+    # HTTP header names and auth schemes must be bare tokens; anything else
+    # (spaces, CR/LF, non-ASCII) could split or smuggle headers.
+    return bool(_TOKEN_RE.match(value))
 
 
 def _normalize(data, limit, secret=""):
@@ -91,26 +115,36 @@ class Provider(WebSearchProvider):
         if len(query) > MAX_QUERY or any(0xD800 <= ord(c) <= 0xDFFF for c in query):
             return {'success': False, 'error': 'Invalid search query.'}
         key = get_provider_env('TAVILY_API_KEY')
-        base = get_provider_env('SEARXNG_URL').rstrip('/')
+        proxy = get_provider_env('TAVILY_BASE_URL').rstrip('/')
+        header = get_provider_env('TAVILY_KEY_HEADER')
+        scheme = get_provider_env('TAVILY_AUTH_SCHEME')
+        searx = get_provider_env('SEARXNG_URL').rstrip('/')
         attempts = []
         if key:
-            attempts.append(('tavily', 'https://api.tavily.com/search', {'query': query, 'max_results': limit, 'include_raw_content': False, 'include_images': False}, {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}))
-        if base:
-            try:
-                parts = urlsplit(base)
-                parts.port  # Validate the port even though it is optional.
-                valid = (len(base) <= MAX_URL and '?' not in base and '#' not in base
-                         and '@' not in parts.netloc and parts.scheme in ('http', 'https')
-                         and bool(parts.hostname) and not any(ord(c) <= 32 or ord(c) == 127
-                         or 0xD800 <= ord(c) <= 0xDFFF for c in base))
-            except ValueError:
-                valid = False
-            if valid:
-                attempts.append(('searxng', base + '/search', {'q': query, 'format': 'json', 'pageno': 1}, {'Accept': 'application/json'}))
+            payload = {'query': query, 'max_results': limit, 'include_raw_content': False, 'include_images': False}
+            if proxy:
+                # Operator-configured endpoint: the key is a proxy subscription key and
+                # is sent only to that base URL, never to the default Tavily API. The
+                # delivery header is mandatory (TAVILY_KEY_HEADER, optionally
+                # TAVILY_AUTH_SCHEME) — no built-in default, so the key is never sent
+                # to an endpoint that was not explicitly configured to receive it. Any
+                # missing or invalid setting disables the Tavily attempt.
+                name = header
+                value = (scheme + ' ' + key) if scheme else key
+                if (name and _valid_token(name) and (not scheme or _valid_token(scheme))
+                        and _valid_base(proxy)
+                        and not any(ord(c) < 32 or ord(c) == 127 for c in value)):
+                    attempts.append(('tavily', proxy + '/search', payload,
+                                     {name: value, 'Content-Type': 'application/json'}, 'POST'))
+            else:
+                attempts.append(('tavily', 'https://api.tavily.com/search', payload,
+                                 {'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'}, 'POST'))
+        if searx and _valid_base(searx):
+            attempts.append(('searxng', searx + '/search', {'q': query, 'format': 'json', 'pageno': 1}, {'Accept': 'application/json'}, 'GET'))
         failed = []
-        for name, url, payload, headers in attempts:
+        for name, url, payload, headers, method in attempts:
             try:
-                data = _request(url, payload, headers)
+                data = _request(url, payload, headers, method)
                 rows, skipped, altered = _normalize(data, limit, key)
                 if name == 'searxng' and 'unresponsive_engines' in data and not isinstance(data['unresponsive_engines'], list):
                     raise ValueError('invalid engine metadata')
